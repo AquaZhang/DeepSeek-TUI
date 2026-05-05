@@ -5820,7 +5820,7 @@ fn active_subagent_status_label(app: &App) -> Option<String> {
     if let Some(elapsed) = elapsed {
         parts.push(elapsed);
     }
-    parts.push("Alt+4".to_string());
+    parts.push(format_chord_for_current_platform("Alt+4"));
     Some(parts.join(" \u{00B7} "))
 }
 
@@ -5894,7 +5894,7 @@ fn active_tool_status_label(app: &App) -> Option<String> {
     if active_foreground_shell_running(app) {
         parts.push("Ctrl+B shell".to_string());
     }
-    parts.push("Alt+V".to_string());
+    parts.push(format_chord_for_current_platform("Alt+V"));
     Some(parts.join(" \u{00B7} "))
 }
 
@@ -7288,9 +7288,14 @@ fn selected_detail_footer_label(app: &App) -> Option<String> {
     )?;
     let label = detail_target_label(app, cell_index)?;
     Some(format!(
-        "Alt+V details: {}",
+        "{} details: {}",
+        format_chord_for_current_platform("Alt+V"),
         truncate_line_to_width(&label, 34)
     ))
+}
+
+fn format_chord_for_current_platform(chord: &str) -> String {
+    crate::tui::keybindings::format_chord_for_platform_with_macos(chord, cfg!(target_os = "macos"))
 }
 
 fn detail_target_label(app: &App, cell_index: usize) -> Option<String> {

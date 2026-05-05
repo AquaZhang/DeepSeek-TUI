@@ -4,6 +4,8 @@ This is the source-of-truth catalog of every keyboard shortcut the TUI recognize
 
 Bindings are not (yet) user-configurable — tracked for a future release (#436, #437). This document is the contract that future config-file overrides will name into.
 
+On macOS, every `Alt` binding maps to the keyboard's Option key. The TUI renders those shortcuts as `⌥` on macOS and as `Alt` on Linux and Windows.
+
 ## Global (any context)
 
 | Chord                | Action                                                        |

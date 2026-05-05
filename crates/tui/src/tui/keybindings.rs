@@ -69,6 +69,23 @@ pub struct KeybindingEntry {
     pub section: KeybindingSection,
 }
 
+/// Render a portable catalog chord for the current platform.
+///
+/// The catalog stores `Alt` because it is the crossterm/keymap name shared
+/// across platforms. On macOS, users see Option/`⌥` on their keyboard, so
+/// render labels with the macOS glyph while keeping the catalog portable.
+pub fn format_chord_for_platform(chord: &str) -> String {
+    format_chord_for_platform_with_macos(chord, cfg!(target_os = "macos"))
+}
+
+pub(crate) fn format_chord_for_platform_with_macos(chord: &str, is_macos: bool) -> String {
+    if is_macos {
+        chord.replace("Alt+", "⌥+").replace("Alt-", "⌥-")
+    } else {
+        chord.to_string()
+    }
+}
+
 /// Canonical list of keybindings shown in the help overlay.
 ///
 /// Strings are written in the same notation the existing help screen uses so
@@ -345,5 +362,26 @@ mod tests {
         ranks.sort_unstable();
         ranks.dedup();
         assert_eq!(ranks.len(), sections.len(), "ranks must be unique");
+    }
+
+    #[test]
+    fn macos_formatter_renders_alt_as_option_glyph() {
+        assert_eq!(format_chord_for_platform_with_macos("Alt+V", true), "⌥+V");
+        assert_eq!(
+            format_chord_for_platform_with_macos("Ctrl+J / Alt+Enter", true),
+            "Ctrl+J / ⌥+Enter"
+        );
+        assert_eq!(
+            format_chord_for_platform_with_macos("Alt-Enter", true),
+            "⌥-Enter"
+        );
+    }
+
+    #[test]
+    fn non_macos_formatter_keeps_alt_label() {
+        assert_eq!(
+            format_chord_for_platform_with_macos("Alt+1 / Alt+2", false),
+            "Alt+1 / Alt+2"
+        );
     }
 }

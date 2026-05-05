@@ -30,18 +30,16 @@ use ratatui::{
     text::Span,
 };
 
-// Compile-time platform detection. The `#[cfg(test)]` arm forces the macOS
-// rendering during `cargo test` so unit tests are deterministic regardless of
-// the host they run on (CI hits Ubuntu, macOS, and Windows).
-#[cfg(test)]
-const ALT_PREFIX: &str = "⌥+";
-#[cfg(all(not(test), target_os = "macos"))]
-const ALT_PREFIX: &str = "⌥+";
-#[cfg(all(not(test), not(target_os = "macos")))]
-const ALT_PREFIX: &str = "alt+";
-
 const CTRL_PREFIX: &str = "ctrl+";
 const SHIFT_PREFIX: &str = "shift+";
+
+fn alt_prefix_for_platform() -> &'static str {
+    if cfg!(any(test, target_os = "macos")) {
+        "⌥+"
+    } else {
+        "alt+"
+    }
+}
 
 /// A typed representation of a single chord (key + modifiers).
 ///
@@ -104,7 +102,7 @@ fn modifiers_to_string(modifiers: KeyModifiers) -> String {
         result.push_str(SHIFT_PREFIX);
     }
     if modifiers.contains(KeyModifiers::ALT) {
-        result.push_str(ALT_PREFIX);
+        result.push_str(alt_prefix_for_platform());
     }
     result
 }

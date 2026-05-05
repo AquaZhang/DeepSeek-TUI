@@ -24,7 +24,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::commands;
 use crate::localization::{Locale, MessageId, tr};
 use crate::palette;
-use crate::tui::keybindings::KEYBINDINGS;
+use crate::tui::keybindings::{KEYBINDINGS, format_chord_for_platform};
 use crate::tui::views::{ModalKind, ModalView, ViewAction};
 
 /// Two top-level sections rendered in the overlay.
@@ -182,15 +182,16 @@ fn build_entries(locale: Locale) -> Vec<HelpEntry> {
     }
 
     for binding in KEYBINDINGS {
-        let label = binding.chord.to_string();
+        let label = format_chord_for_platform(binding.chord);
         let description = format!(
             "[{}] {}",
             binding.section.label(locale),
             tr(locale, binding.description_id)
         );
         let haystack = format!(
-            "{} {}",
+            "{} {} {}",
             label.to_ascii_lowercase(),
+            binding.chord.to_ascii_lowercase(),
             description.to_ascii_lowercase()
         );
         entries.push(HelpEntry {
