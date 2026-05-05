@@ -125,6 +125,8 @@ pub struct EngineConfig {
     /// session-scoped approvals (`/network allow <host>`) persist for the
     /// remainder of the run.
     pub network_policy: Option<crate::network_policy::NetworkPolicyDecider>,
+    /// Search backend priority for the `web_search` tool.
+    pub web_search_backend: crate::config::WebSearchBackend,
     /// Whether to take side-git workspace snapshots before/after each turn.
     pub snapshots_enabled: bool,
     /// Post-edit LSP diagnostics injection (#136). When `None`, the engine
@@ -170,6 +172,7 @@ impl Default for EngineConfig {
             plan_state: new_shared_plan_state(),
             max_spawn_depth: crate::tools::subagent::DEFAULT_MAX_SPAWN_DEPTH,
             network_policy: None,
+            web_search_backend: crate::config::WebSearchBackend::Auto,
             snapshots_enabled: true,
             lsp_config: None,
             runtime_services: RuntimeToolServices::default(),

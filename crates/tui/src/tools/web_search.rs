@@ -1,4 +1,4 @@
-//! Web search tool backed by DuckDuckGo HTML results (with Bing fallback).
+//! Web search tool backed by configurable DuckDuckGo/Bing HTML results.
 //!
 //! This is the primary web search surface for agents. For browsing workflows
 //! (page open, click, screenshot) use a direct URL approach instead.
@@ -6,6 +6,7 @@
 use super::spec::{
     ApprovalRequirement, ToolCapability, ToolContext, ToolError, ToolResult, ToolSpec, optional_u64,
 };
+use crate::config::WebSearchBackend;
 use crate::network_policy::{Decision, NetworkPolicyDecider};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose};
@@ -106,7 +107,85 @@ struct WebSearchResponse {
     results: Vec<WebSearchEntry>,
 }
 
-pub struct WebSearchTool;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchProvider {
+    DuckDuckGo,
+    Bing,
+}
+
+impl SearchProvider {
+    fn source(self) -> &'static str {
+        match self {
+            Self::DuckDuckGo => "duckduckgo",
+            Self::Bing => "bing",
+        }
+    }
+
+    fn display_name(self) -> &'static str {
+        match self {
+            Self::DuckDuckGo => "DuckDuckGo",
+            Self::Bing => "Bing",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SearchAttempt {
+    provider: SearchProvider,
+    results: Vec<WebSearchEntry>,
+    duckduckgo_challenge: bool,
+}
+
+#[derive(Debug, Clone)]
+struct SearchSuccess {
+    source: SearchProvider,
+    results: Vec<WebSearchEntry>,
+    warnings: Vec<String>,
+}
+
+const AUTO_PRIORITY: &[SearchProvider] = &[SearchProvider::DuckDuckGo, SearchProvider::Bing];
+const DUCKDUCKGO_PRIORITY: &[SearchProvider] = &[SearchProvider::DuckDuckGo];
+const BING_PRIORITY: &[SearchProvider] = &[SearchProvider::Bing, SearchProvider::DuckDuckGo];
+
+fn provider_priority(backend: WebSearchBackend) -> &'static [SearchProvider] {
+    match backend {
+        WebSearchBackend::Auto => AUTO_PRIORITY,
+        WebSearchBackend::DuckDuckGo => DUCKDUCKGO_PRIORITY,
+        WebSearchBackend::Bing => BING_PRIORITY,
+    }
+}
+
+pub struct WebSearchTool {
+    backend: WebSearchBackend,
+    description: String,
+}
+
+impl Default for WebSearchTool {
+    fn default() -> Self {
+        Self::new(WebSearchBackend::Auto)
+    }
+}
+
+impl WebSearchTool {
+    #[must_use]
+    pub fn new(backend: WebSearchBackend) -> Self {
+        Self {
+            backend,
+            description: description_for_backend(backend),
+        }
+    }
+}
+
+fn description_for_backend(backend: WebSearchBackend) -> String {
+    let backend_note = match backend {
+        WebSearchBackend::Auto => "Active backend: auto (DuckDuckGo first, Bing fallback).",
+        WebSearchBackend::DuckDuckGo => "Active backend: DuckDuckGo only.",
+        WebSearchBackend::Bing => "Active backend: Bing first, DuckDuckGo fallback.",
+    };
+    format!(
+        "Search the web using DuckDuckGo or Bing and return structured results with URLs and snippets. {backend_note}"
+    )
+}
 
 #[async_trait]
 impl ToolSpec for WebSearchTool {
@@ -114,8 +193,8 @@ impl ToolSpec for WebSearchTool {
         "web_search"
     }
 
-    fn description(&self) -> &'static str {
-        "Search the web using DuckDuckGo or Bing and return structured results with URLs and snippets."
+    fn description(&self) -> &str {
+        &self.description
     }
 
     fn input_schema(&self) -> Value {
@@ -172,13 +251,7 @@ impl ToolSpec for WebSearchTool {
         let max_results = max_results.clamp(1, MAX_RESULTS);
         let timeout_ms = optional_u64(&input, "timeout_ms", DEFAULT_TIMEOUT_MS).min(60_000);
 
-        // Per-domain network policy gate (#135). The "host" for web search is
-        // the upstream search engine domain — DuckDuckGo first, Bing on
-        // fallback. We gate DuckDuckGo here; Bing is gated separately inside
-        // `run_bing_search` so a deny on one engine doesn't block the other.
         let decider = context.network_policy.as_ref();
-        check_policy(decider, DUCKDUCKGO_HOST)?;
-
         let client = reqwest::Client::builder()
             .timeout(Duration::from_millis(timeout_ms))
             .user_agent(USER_AGENT)
@@ -187,77 +260,32 @@ impl ToolSpec for WebSearchTool {
                 ToolError::execution_failed(format!("Failed to build HTTP client: {e}"))
             })?;
 
-        let encoded = url_encode(&query);
-        let url = format!("https://html.duckduckgo.com/html/?q={encoded}");
-        let resp = client
-            .get(&url)
-            .header(
-                "Accept",
-                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            )
-            .header("Accept-Language", "en-US,en;q=0.5")
-            .send()
-            .await
-            .map_err(|e| ToolError::execution_failed(format!("Web search request failed: {e}")))?;
-
-        let status = resp.status();
-        let body = resp
-            .text()
-            .await
-            .map_err(|e| ToolError::execution_failed(format!("Failed to read response: {e}")))?;
-
-        if !status.is_success() {
-            return Err(ToolError::execution_failed(format!(
-                "Web search failed: HTTP {}",
-                status.as_u16()
-            )));
-        }
-
-        let mut results = parse_duckduckgo_results(&body, max_results);
-        let mut source = "duckduckgo".to_string();
-        let mut message_suffix = None;
-        if results.is_empty() {
-            let duckduckgo_blocked = is_duckduckgo_challenge(&body);
-            // Bing is a separate host — gate it independently so a deny on
-            // DuckDuckGo doesn't silently let Bing through (and vice versa).
-            check_policy(decider, BING_HOST)?;
-            match run_bing_search(&client, &query, max_results).await {
-                Ok(fallback_results) if !fallback_results.is_empty() => {
-                    results = fallback_results;
-                    source = "bing".to_string();
-                    message_suffix = Some(if duckduckgo_blocked {
-                        "DuckDuckGo returned a bot challenge; used Bing fallback"
-                    } else {
-                        "DuckDuckGo returned no parseable results; used Bing fallback"
-                    });
-                }
-                Ok(_) if duckduckgo_blocked => {
-                    return Err(ToolError::execution_failed(
-                        "DuckDuckGo returned a bot challenge and Bing fallback returned no results",
-                    ));
-                }
-                Err(err) if duckduckgo_blocked => {
-                    return Err(ToolError::execution_failed(format!(
-                        "DuckDuckGo returned a bot challenge and Bing fallback failed: {err}"
-                    )));
-                }
-                Ok(_) | Err(_) => {}
-            }
-        }
-        let message = if results.is_empty() {
+        let search = run_provider_chain(
+            &client,
+            decider,
+            &query,
+            max_results,
+            provider_priority(self.backend),
+        )
+        .await?;
+        let message = if search.results.is_empty() {
             "No results found".to_string()
-        } else if let Some(suffix) = message_suffix {
-            format!("Found {} result(s). {suffix}", results.len())
+        } else if search.warnings.is_empty() {
+            format!("Found {} result(s)", search.results.len())
         } else {
-            format!("Found {} result(s)", results.len())
+            format!(
+                "Found {} result(s). {}",
+                search.results.len(),
+                search.warnings.join("; ")
+            )
         };
 
         let response = WebSearchResponse {
             query,
-            source,
-            count: results.len(),
+            source: search.source.source().to_string(),
+            count: search.results.len(),
             message,
-            results,
+            results: search.results,
         };
 
         ToolResult::json(&response).map_err(|e| ToolError::execution_failed(e.to_string()))
@@ -316,13 +344,138 @@ fn search_query_items(input: &Value) -> impl Iterator<Item = &Value> {
         .flat_map(|items| items.iter())
 }
 
+async fn run_provider_chain(
+    client: &reqwest::Client,
+    decider: Option<&NetworkPolicyDecider>,
+    query: &str,
+    max_results: usize,
+    providers: &[SearchProvider],
+) -> Result<SearchSuccess, ToolError> {
+    let mut warnings = Vec::new();
+    let mut final_results = Vec::new();
+    let mut final_source = providers
+        .first()
+        .copied()
+        .unwrap_or(SearchProvider::DuckDuckGo);
+    let mut saw_duckduckgo_challenge = false;
+
+    for (idx, provider) in providers.iter().copied().enumerate() {
+        let attempt = run_search_provider(client, decider, provider, query, max_results).await?;
+        if !attempt.results.is_empty() {
+            final_source = attempt.provider;
+            final_results = attempt.results;
+            break;
+        }
+
+        if attempt.duckduckgo_challenge {
+            saw_duckduckgo_challenge = true;
+        }
+        if idx + 1 < providers.len() {
+            warnings.push(if attempt.duckduckgo_challenge {
+                format!(
+                    "{} returned a bot challenge; used {} fallback",
+                    attempt.provider.display_name(),
+                    providers[idx + 1].display_name()
+                )
+            } else {
+                format!(
+                    "{} returned no parseable results; used {} fallback",
+                    attempt.provider.display_name(),
+                    providers[idx + 1].display_name()
+                )
+            });
+        }
+    }
+
+    if final_results.is_empty()
+        && saw_duckduckgo_challenge
+        && providers.contains(&SearchProvider::Bing)
+    {
+        return Err(ToolError::execution_failed(
+            "DuckDuckGo returned a bot challenge and fallback returned no results",
+        ));
+    }
+
+    Ok(SearchSuccess {
+        source: final_source,
+        results: final_results,
+        warnings,
+    })
+}
+
+async fn run_search_provider(
+    client: &reqwest::Client,
+    decider: Option<&NetworkPolicyDecider>,
+    provider: SearchProvider,
+    query: &str,
+    max_results: usize,
+) -> Result<SearchAttempt, ToolError> {
+    match provider {
+        SearchProvider::DuckDuckGo => {
+            run_duckduckgo_search(client, decider, query, max_results).await
+        }
+        SearchProvider::Bing => run_bing_search(client, decider, query, max_results).await,
+    }
+}
+
+async fn run_duckduckgo_search(
+    client: &reqwest::Client,
+    decider: Option<&NetworkPolicyDecider>,
+    query: &str,
+    max_results: usize,
+) -> Result<SearchAttempt, ToolError> {
+    check_policy(decider, DUCKDUCKGO_HOST)?;
+    let encoded = url_encode(query);
+    let url = format!("https://html.duckduckgo.com/html/?q={encoded}");
+    let resp = client
+        .get(&url)
+        .header(
+            "Accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )
+        .header("Accept-Language", "en-US,en;q=0.5")
+        .send()
+        .await
+        .map_err(|e| ToolError::execution_failed(format!("Web search request failed: {e}")))?;
+
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| ToolError::execution_failed(format!("Failed to read response: {e}")))?;
+
+    if !status.is_success() {
+        return Err(ToolError::execution_failed(format!(
+            "Web search failed: HTTP {}",
+            status.as_u16()
+        )));
+    }
+
+    Ok(SearchAttempt {
+        provider: SearchProvider::DuckDuckGo,
+        results: parse_duckduckgo_results(&body, max_results),
+        duckduckgo_challenge: is_duckduckgo_challenge(&body),
+    })
+}
+
 async fn run_bing_search(
+    client: &reqwest::Client,
+    decider: Option<&NetworkPolicyDecider>,
+    query: &str,
+    max_results: usize,
+) -> Result<SearchAttempt, ToolError> {
+    check_policy(decider, BING_HOST)?;
+    run_bing_search_with_base_url(client, query, max_results, "https://www.bing.com").await
+}
+
+async fn run_bing_search_with_base_url(
     client: &reqwest::Client,
     query: &str,
     max_results: usize,
-) -> Result<Vec<WebSearchEntry>, ToolError> {
+    base_url: &str,
+) -> Result<SearchAttempt, ToolError> {
     let encoded = url_encode(query);
-    let url = format!("https://www.bing.com/search?q={encoded}");
+    let url = format!("{}/search?q={encoded}", base_url.trim_end_matches('/'));
     let resp = client
         .get(&url)
         .header(
@@ -346,7 +499,11 @@ async fn run_bing_search(
         )));
     }
 
-    Ok(parse_bing_results(&body, max_results))
+    Ok(SearchAttempt {
+        provider: SearchProvider::Bing,
+        results: parse_bing_results(&body, max_results),
+        duckduckgo_challenge: false,
+    })
 }
 
 fn parse_duckduckgo_results(html: &str, max_results: usize) -> Vec<WebSearchEntry> {
@@ -524,8 +681,15 @@ fn extract_query_param(url: &str, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_search_query, optional_search_max_results};
+    use super::{
+        SearchProvider, WebSearchTool, extract_search_query, optional_search_max_results,
+        provider_priority, run_bing_search_with_base_url,
+    };
+    use crate::config::WebSearchBackend;
+    use crate::tools::spec::ToolSpec;
     use serde_json::json;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
     fn extract_search_query_accepts_legacy_query() {
@@ -554,5 +718,57 @@ mod tests {
         let err = extract_search_query(&json!({"max_results": 2}))
             .expect_err("missing query should fail");
         assert!(format!("{err}").contains("missing required field 'query'"));
+    }
+
+    #[test]
+    fn bing_backend_uses_bing_primary_priority() {
+        assert_eq!(
+            provider_priority(WebSearchBackend::Bing),
+            &[SearchProvider::Bing, SearchProvider::DuckDuckGo]
+        );
+    }
+
+    #[test]
+    fn tool_description_names_active_backend() {
+        let tool = WebSearchTool::new(WebSearchBackend::Bing);
+        assert!(tool.description().contains("Active backend: Bing first"));
+
+        let tool = WebSearchTool::new(WebSearchBackend::Auto);
+        assert!(tool.description().contains("Active backend: auto"));
+    }
+
+    #[tokio::test]
+    async fn bing_primary_path_parses_bing_results() {
+        let server = MockServer::start().await;
+        let html = r#"
+            <html><body>
+              <ol>
+                <li class="b_algo">
+                  <h2><a href="https://www.bing.com/ck/a?u=a1aHR0cHM6Ly9leGFtcGxlLmNvbS9wYXRoP3E9MQ">Example &amp; Result</a></h2>
+                  <div class="b_caption"><p>Snippet &amp; details</p></div>
+                </li>
+              </ol>
+            </body></html>
+        "#;
+        Mock::given(method("GET"))
+            .and(path("/search"))
+            .and(query_param("q", "deepseek v4"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(html))
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let attempt = run_bing_search_with_base_url(&client, "deepseek v4", 5, &server.uri())
+            .await
+            .expect("bing primary search should parse mock response");
+
+        assert_eq!(attempt.provider, SearchProvider::Bing);
+        assert_eq!(attempt.results.len(), 1);
+        assert_eq!(attempt.results[0].title, "Example & Result");
+        assert_eq!(attempt.results[0].url, "https://example.com/path?q=1");
+        assert_eq!(
+            attempt.results[0].snippet.as_deref(),
+            Some("Snippet & details")
+        );
     }
 }

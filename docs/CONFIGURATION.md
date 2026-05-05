@@ -463,6 +463,19 @@ You can also override features for a single run:
 
 Use `deepseek-tui features list` to inspect known flags and their effective state.
 
+## Web Search
+
+The compatibility `web_search` tool can prefer a specific search backend:
+
+```toml
+[web_search]
+backend = "auto" # auto | duckduckgo | bing
+```
+
+- `auto` (default): DuckDuckGo first, then Bing fallback.
+- `duckduckgo`: DuckDuckGo only.
+- `bing`: Bing first, then DuckDuckGo fallback.
+
 ## Local Media Attachments
 
 Use `@path/to/file` in the composer to add local text file or directory context

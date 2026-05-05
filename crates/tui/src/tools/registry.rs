@@ -547,11 +547,17 @@ impl ToolRegistryBuilder {
     /// Include web search tools.
     #[must_use]
     pub fn with_web_tools(self) -> Self {
+        self.with_web_tools_for_backend(crate::config::WebSearchBackend::Auto)
+    }
+
+    /// Include web search tools with an explicit search backend priority.
+    #[must_use]
+    pub fn with_web_tools_for_backend(self, backend: crate::config::WebSearchBackend) -> Self {
         use super::fetch_url::FetchUrlTool;
         use super::finance::FinanceTool;
         use super::web_run::WebRunTool;
         use super::web_search::WebSearchTool;
-        self.with_tool(Arc::new(WebSearchTool))
+        self.with_tool(Arc::new(WebSearchTool::new(backend)))
             .with_tool(Arc::new(FetchUrlTool))
             .with_tool(Arc::new(FinanceTool::new()))
             .with_tool(Arc::new(WebRunTool))
@@ -1297,6 +1303,27 @@ mod tests {
         let registry = ToolRegistryBuilder::new().with_web_tools().build(ctx);
 
         assert!(registry.contains("finance"));
+    }
+
+    #[test]
+    fn test_builder_with_web_tools_uses_configured_backend_description() {
+        let tmp = tempdir().expect("tempdir");
+        let ctx = ToolContext::new(tmp.path().to_path_buf());
+
+        let registry = ToolRegistryBuilder::new()
+            .with_web_tools_for_backend(crate::config::WebSearchBackend::Bing)
+            .build(ctx);
+
+        let api_tools = registry.to_api_tools();
+        let web_search = api_tools
+            .iter()
+            .find(|tool| tool.name == "web_search")
+            .expect("web_search tool should be registered");
+        assert!(
+            web_search
+                .description
+                .contains("Active backend: Bing first")
+        );
     }
 
     #[test]

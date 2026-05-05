@@ -3740,6 +3740,7 @@ async fn run_exec_agent(
         plan_state: new_shared_plan_state(),
         max_spawn_depth: crate::tools::subagent::DEFAULT_MAX_SPAWN_DEPTH,
         network_policy,
+        web_search_backend: config.web_search_backend(),
         snapshots_enabled: config.snapshots_config().enabled,
         lsp_config,
         runtime_services: crate::tools::spec::RuntimeToolServices::default(),

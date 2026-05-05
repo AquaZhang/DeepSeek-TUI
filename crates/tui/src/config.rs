@@ -361,6 +361,35 @@ pub struct MemoryConfig {
     pub enabled: Option<bool>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebSearchBackend {
+    #[default]
+    Auto,
+    #[serde(rename = "duckduckgo")]
+    DuckDuckGo,
+    Bing,
+}
+
+impl WebSearchBackend {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::DuckDuckGo => "duckduckgo",
+            Self::Bing => "bing",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct WebSearchConfig {
+    /// Search backend priority: `"auto"` (DuckDuckGo then Bing),
+    /// `"duckduckgo"` (DuckDuckGo only), or `"bing"` (Bing then DuckDuckGo).
+    #[serde(default)]
+    pub backend: WebSearchBackend,
+}
+
 impl SnapshotsConfig {
     #[must_use]
     pub fn max_age(&self) -> std::time::Duration {
@@ -691,6 +720,10 @@ pub struct Config {
     /// to a permissive default that mirrors pre-v0.7.0 behavior.
     #[serde(default)]
     pub network: Option<NetworkPolicyToml>,
+
+    /// Web search backend priority.
+    #[serde(default)]
+    pub web_search: Option<WebSearchConfig>,
 
     /// Community skill installer settings (#140). When absent, installer
     /// commands fall back to the bundled defaults
@@ -1301,6 +1334,14 @@ impl Config {
             .as_ref()
             .and_then(|m| m.enabled)
             .unwrap_or(false)
+    }
+
+    #[must_use]
+    pub fn web_search_backend(&self) -> WebSearchBackend {
+        self.web_search
+            .as_ref()
+            .map(|cfg| cfg.backend)
+            .unwrap_or_default()
     }
 
     /// Return whether shell execution is allowed.
@@ -1964,6 +2005,7 @@ fn merge_config(base: Config, override_cfg: Config) -> Config {
         features: merge_features(base.features, override_cfg.features),
         notifications: override_cfg.notifications.or(base.notifications),
         network: override_cfg.network.or(base.network),
+        web_search: override_cfg.web_search.or(base.web_search),
         skills: override_cfg.skills.or(base.skills),
         snapshots: override_cfg.snapshots.or(base.snapshots),
         memory: override_cfg.memory.or(base.memory),
@@ -3777,6 +3819,27 @@ api_key = "novita-table-key"
         };
 
         assert!(has_api_key_for(&config, ApiProvider::DeepseekCN));
+        Ok(())
+    }
+
+    #[test]
+    fn web_search_backend_defaults_to_auto() {
+        assert_eq!(
+            Config::default().web_search_backend(),
+            WebSearchBackend::Auto
+        );
+    }
+
+    #[test]
+    fn web_search_backend_parses_bing_config() -> Result<()> {
+        let parsed: ConfigFile = toml::from_str(
+            r#"
+            [web_search]
+            backend = "bing"
+            "#,
+        )?;
+
+        assert_eq!(parsed.base.web_search_backend(), WebSearchBackend::Bing);
         Ok(())
     }
 

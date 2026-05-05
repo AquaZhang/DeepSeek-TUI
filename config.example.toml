@@ -242,6 +242,15 @@ mcp = true
 exec_policy = true
 
 # ─────────────────────────────────────────────────────────────────────────────────
+# Web Search
+# ─────────────────────────────────────────────────────────────────────────────────
+# auto = DuckDuckGo first, then Bing fallback.
+# bing = Bing first, then DuckDuckGo fallback.
+# duckduckgo = DuckDuckGo only.
+[web_search]
+backend = "auto" # auto | duckduckgo | bing
+
+# ─────────────────────────────────────────────────────────────────────────────────
 # Retry Configuration
 # ─────────────────────────────────────────────────────────────────────────────────
 [retry]

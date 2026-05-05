@@ -536,6 +536,7 @@ fn build_engine_config(app: &App, config: &Config) -> EngineConfig {
         network_policy: config.network.clone().map(|toml_cfg| {
             crate::network_policy::NetworkPolicyDecider::with_default_audit(toml_cfg.into_runtime())
         }),
+        web_search_backend: config.web_search_backend(),
         snapshots_enabled: config.snapshots_config().enabled,
         lsp_config: config
             .lsp
