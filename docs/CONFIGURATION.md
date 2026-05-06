@@ -472,6 +472,9 @@ The compatibility `web_search` tool can prefer a specific search backend:
 backend = "auto" # auto | duckduckgo | bing
 ```
 
+If `EXA_API_KEY` is set, Exa runs before the configured backend chain and falls
+back to the configured providers when the API request fails.
+
 - `auto` (default): DuckDuckGo first, then Bing fallback.
 - `duckduckgo`: DuckDuckGo only.
 - `bing`: Bing first, then DuckDuckGo fallback.

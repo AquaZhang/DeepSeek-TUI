@@ -11,13 +11,15 @@ use crate::network_policy::{Decision, NetworkPolicyDecider};
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose};
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::OnceLock;
 use std::time::Duration;
 
 const DUCKDUCKGO_HOST: &str = "html.duckduckgo.com";
 const BING_HOST: &str = "www.bing.com";
+const EXA_HOST: &str = "api.exa.ai";
+const EXA_API_KEY_ENV: &str = "EXA_API_KEY";
 
 /// Returns `Ok(())` if the policy allows the call, or a `ToolError` otherwise.
 /// Falls through silently when no policy is attached (back-compat).
@@ -109,6 +111,7 @@ struct WebSearchResponse {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SearchProvider {
+    Exa,
     DuckDuckGo,
     Bing,
 }
@@ -116,6 +119,7 @@ enum SearchProvider {
 impl SearchProvider {
     fn source(self) -> &'static str {
         match self {
+            Self::Exa => "exa",
             Self::DuckDuckGo => "duckduckgo",
             Self::Bing => "bing",
         }
@@ -123,6 +127,7 @@ impl SearchProvider {
 
     fn display_name(self) -> &'static str {
         match self {
+            Self::Exa => "Exa",
             Self::DuckDuckGo => "DuckDuckGo",
             Self::Bing => "Bing",
         }
@@ -147,12 +152,35 @@ const AUTO_PRIORITY: &[SearchProvider] = &[SearchProvider::DuckDuckGo, SearchPro
 const DUCKDUCKGO_PRIORITY: &[SearchProvider] = &[SearchProvider::DuckDuckGo];
 const BING_PRIORITY: &[SearchProvider] = &[SearchProvider::Bing, SearchProvider::DuckDuckGo];
 
-fn provider_priority(backend: WebSearchBackend) -> &'static [SearchProvider] {
-    match backend {
+#[derive(Debug, Clone, Copy)]
+struct SearchEndpoints<'a> {
+    duckduckgo_base_url: &'a str,
+    bing_base_url: &'a str,
+    exa_base_url: &'a str,
+}
+
+impl Default for SearchEndpoints<'static> {
+    fn default() -> Self {
+        Self {
+            duckduckgo_base_url: "https://html.duckduckgo.com",
+            bing_base_url: "https://www.bing.com",
+            exa_base_url: "https://api.exa.ai",
+        }
+    }
+}
+
+fn provider_priority(backend: WebSearchBackend, include_exa: bool) -> Vec<SearchProvider> {
+    let base = match backend {
         WebSearchBackend::Auto => AUTO_PRIORITY,
         WebSearchBackend::DuckDuckGo => DUCKDUCKGO_PRIORITY,
         WebSearchBackend::Bing => BING_PRIORITY,
+    };
+    let mut providers = Vec::with_capacity(base.len() + usize::from(include_exa));
+    if include_exa {
+        providers.push(SearchProvider::Exa);
     }
+    providers.extend_from_slice(base);
+    providers
 }
 
 pub struct WebSearchTool {
@@ -169,21 +197,27 @@ impl Default for WebSearchTool {
 impl WebSearchTool {
     #[must_use]
     pub fn new(backend: WebSearchBackend) -> Self {
+        let exa_enabled = exa_api_key_from_env().is_some();
         Self {
             backend,
-            description: description_for_backend(backend),
+            description: description_for_backend(backend, exa_enabled),
         }
     }
 }
 
-fn description_for_backend(backend: WebSearchBackend) -> String {
+fn description_for_backend(backend: WebSearchBackend, exa_enabled: bool) -> String {
     let backend_note = match backend {
         WebSearchBackend::Auto => "Active backend: auto (DuckDuckGo first, Bing fallback).",
         WebSearchBackend::DuckDuckGo => "Active backend: DuckDuckGo only.",
         WebSearchBackend::Bing => "Active backend: Bing first, DuckDuckGo fallback.",
     };
+    let exa_note = if exa_enabled {
+        " Exa API is active from EXA_API_KEY and runs before the configured backend chain."
+    } else {
+        " Set EXA_API_KEY to try Exa before the configured backend chain."
+    };
     format!(
-        "Search the web using DuckDuckGo or Bing and return structured results with URLs and snippets. {backend_note}"
+        "Search the web using Exa, DuckDuckGo, or Bing and return structured results with URLs and snippets. {backend_note}{exa_note}"
     )
 }
 
@@ -260,12 +294,16 @@ impl ToolSpec for WebSearchTool {
                 ToolError::execution_failed(format!("Failed to build HTTP client: {e}"))
             })?;
 
+        let exa_api_key = exa_api_key_from_env();
+        let providers = provider_priority(self.backend, exa_api_key.is_some());
         let search = run_provider_chain(
             &client,
             decider,
             &query,
             max_results,
-            provider_priority(self.backend),
+            &providers,
+            exa_api_key.as_deref(),
+            SearchEndpoints::default(),
         )
         .await?;
         let message = if search.results.is_empty() {
@@ -290,6 +328,13 @@ impl ToolSpec for WebSearchTool {
 
         ToolResult::json(&response).map_err(|e| ToolError::execution_failed(e.to_string()))
     }
+}
+
+fn exa_api_key_from_env() -> Option<String> {
+    std::env::var(EXA_API_KEY_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 fn extract_search_query(input: &Value) -> Result<String, ToolError> {
@@ -350,6 +395,8 @@ async fn run_provider_chain(
     query: &str,
     max_results: usize,
     providers: &[SearchProvider],
+    exa_api_key: Option<&str>,
+    endpoints: SearchEndpoints<'_>,
 ) -> Result<SearchSuccess, ToolError> {
     let mut warnings = Vec::new();
     let mut final_results = Vec::new();
@@ -360,7 +407,27 @@ async fn run_provider_chain(
     let mut saw_duckduckgo_challenge = false;
 
     for (idx, provider) in providers.iter().copied().enumerate() {
-        let attempt = run_search_provider(client, decider, provider, query, max_results).await?;
+        let attempt = match run_search_provider(
+            client,
+            decider,
+            provider,
+            query,
+            max_results,
+            exa_api_key,
+            endpoints,
+        )
+        .await
+        {
+            Ok(attempt) => attempt,
+            Err(err) if provider == SearchProvider::Exa && idx + 1 < providers.len() => {
+                warnings.push(format!(
+                    "Exa failed: {err}; used {} fallback",
+                    providers[idx + 1].display_name()
+                ));
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         if !attempt.results.is_empty() {
             final_source = attempt.provider;
             final_results = attempt.results;
@@ -409,12 +476,37 @@ async fn run_search_provider(
     provider: SearchProvider,
     query: &str,
     max_results: usize,
+    exa_api_key: Option<&str>,
+    endpoints: SearchEndpoints<'_>,
 ) -> Result<SearchAttempt, ToolError> {
     match provider {
-        SearchProvider::DuckDuckGo => {
-            run_duckduckgo_search(client, decider, query, max_results).await
+        SearchProvider::Exa => {
+            let api_key = exa_api_key.ok_or_else(|| {
+                ToolError::execution_failed("EXA_API_KEY is required for Exa search")
+            })?;
+            run_exa_search(
+                client,
+                decider,
+                query,
+                max_results,
+                api_key,
+                endpoints.exa_base_url,
+            )
+            .await
         }
-        SearchProvider::Bing => run_bing_search(client, decider, query, max_results).await,
+        SearchProvider::DuckDuckGo => {
+            run_duckduckgo_search(
+                client,
+                decider,
+                query,
+                max_results,
+                endpoints.duckduckgo_base_url,
+            )
+            .await
+        }
+        SearchProvider::Bing => {
+            run_bing_search(client, decider, query, max_results, endpoints.bing_base_url).await
+        }
     }
 }
 
@@ -423,10 +515,11 @@ async fn run_duckduckgo_search(
     decider: Option<&NetworkPolicyDecider>,
     query: &str,
     max_results: usize,
+    base_url: &str,
 ) -> Result<SearchAttempt, ToolError> {
     check_policy(decider, DUCKDUCKGO_HOST)?;
     let encoded = url_encode(query);
-    let url = format!("https://html.duckduckgo.com/html/?q={encoded}");
+    let url = format!("{}/html/?q={encoded}", base_url.trim_end_matches('/'));
     let resp = client
         .get(&url)
         .header(
@@ -458,14 +551,114 @@ async fn run_duckduckgo_search(
     })
 }
 
+#[derive(Debug, Deserialize)]
+struct ExaSearchResponse {
+    #[serde(default)]
+    results: Vec<ExaSearchResult>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExaSearchResult {
+    #[serde(default)]
+    title: Option<String>,
+    url: String,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    highlights: Vec<String>,
+}
+
+async fn run_exa_search(
+    client: &reqwest::Client,
+    decider: Option<&NetworkPolicyDecider>,
+    query: &str,
+    max_results: usize,
+    api_key: &str,
+    base_url: &str,
+) -> Result<SearchAttempt, ToolError> {
+    check_policy(decider, EXA_HOST)?;
+    let url = format!("{}/search", base_url.trim_end_matches('/'));
+    let resp = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("x-api-key", api_key)
+        .json(&json!({
+            "query": query,
+            "numResults": max_results,
+            "type": "auto",
+        }))
+        .send()
+        .await
+        .map_err(|e| ToolError::execution_failed(format!("Exa search request failed: {e}")))?;
+
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| ToolError::execution_failed(format!("Failed to read Exa response: {e}")))?;
+
+    if !status.is_success() {
+        return Err(ToolError::execution_failed(format!(
+            "Exa search failed: HTTP {}",
+            status.as_u16()
+        )));
+    }
+
+    let parsed: ExaSearchResponse = serde_json::from_str(&body).map_err(|e| {
+        ToolError::execution_failed(format!("Failed to parse Exa search response: {e}"))
+    })?;
+
+    let results = parsed
+        .results
+        .into_iter()
+        .take(max_results)
+        .filter_map(exa_result_to_entry)
+        .collect();
+
+    Ok(SearchAttempt {
+        provider: SearchProvider::Exa,
+        results,
+        duckduckgo_challenge: false,
+    })
+}
+
+fn exa_result_to_entry(result: ExaSearchResult) -> Option<WebSearchEntry> {
+    let url = result.url.trim().to_string();
+    if url.is_empty() {
+        return None;
+    }
+    let title = result
+        .title
+        .map(|title| normalize_text(&title))
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| url.clone());
+    let snippet = result
+        .highlights
+        .into_iter()
+        .map(|highlight| normalize_text(&highlight))
+        .find(|highlight| !highlight.is_empty())
+        .or_else(|| result.text.map(|text| normalize_text(&text)))
+        .or_else(|| result.summary.map(|summary| normalize_text(&summary)))
+        .filter(|snippet| !snippet.is_empty());
+
+    Some(WebSearchEntry {
+        title,
+        url,
+        snippet,
+    })
+}
+
 async fn run_bing_search(
     client: &reqwest::Client,
     decider: Option<&NetworkPolicyDecider>,
     query: &str,
     max_results: usize,
+    base_url: &str,
 ) -> Result<SearchAttempt, ToolError> {
     check_policy(decider, BING_HOST)?;
-    run_bing_search_with_base_url(client, query, max_results, "https://www.bing.com").await
+    run_bing_search_with_base_url(client, query, max_results, base_url).await
 }
 
 async fn run_bing_search_with_base_url(
@@ -682,13 +875,14 @@ fn extract_query_param(url: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        SearchProvider, WebSearchTool, extract_search_query, optional_search_max_results,
-        provider_priority, run_bing_search_with_base_url,
+        SearchEndpoints, SearchProvider, WebSearchTool, extract_search_query,
+        optional_search_max_results, provider_priority, run_bing_search_with_base_url,
+        run_exa_search, run_provider_chain,
     };
     use crate::config::WebSearchBackend;
     use crate::tools::spec::ToolSpec;
     use serde_json::json;
-    use wiremock::matchers::{method, path, query_param};
+    use wiremock::matchers::{header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[test]
@@ -723,8 +917,20 @@ mod tests {
     #[test]
     fn bing_backend_uses_bing_primary_priority() {
         assert_eq!(
-            provider_priority(WebSearchBackend::Bing),
-            &[SearchProvider::Bing, SearchProvider::DuckDuckGo]
+            provider_priority(WebSearchBackend::Bing, false),
+            vec![SearchProvider::Bing, SearchProvider::DuckDuckGo]
+        );
+    }
+
+    #[test]
+    fn exa_key_inserts_exa_before_configured_backend_chain() {
+        assert_eq!(
+            provider_priority(WebSearchBackend::Auto, true),
+            vec![
+                SearchProvider::Exa,
+                SearchProvider::DuckDuckGo,
+                SearchProvider::Bing
+            ]
         );
     }
 
@@ -769,6 +975,91 @@ mod tests {
         assert_eq!(
             attempt.results[0].snippet.as_deref(),
             Some("Snippet & details")
+        );
+    }
+
+    #[tokio::test]
+    async fn exa_path_posts_api_request_and_parses_results() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .and(header("x-api-key", "test-key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [{
+                    "title": "Exa & Result",
+                    "url": "https://example.com/exa",
+                    "text": "Exa snippet & details"
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let attempt = run_exa_search(&client, None, "deepseek v4", 5, "test-key", &server.uri())
+            .await
+            .expect("exa search should parse mock response");
+
+        assert_eq!(attempt.provider, SearchProvider::Exa);
+        assert_eq!(attempt.results.len(), 1);
+        assert_eq!(attempt.results[0].title, "Exa & Result");
+        assert_eq!(attempt.results[0].url, "https://example.com/exa");
+        assert_eq!(
+            attempt.results[0].snippet.as_deref(),
+            Some("Exa snippet & details")
+        );
+    }
+
+    #[tokio::test]
+    async fn exa_failure_falls_back_to_configured_chain() {
+        let exa = MockServer::start().await;
+        let duckduckgo = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("temporary failure"))
+            .mount(&exa)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/html/"))
+            .and(query_param("q", "deepseek v4"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"
+                <html><body>
+                  <a class="result__a" href="https://example.com/ddg">DDG &amp; Result</a>
+                  <a class="result__snippet">DDG snippet &amp; details</a>
+                </body></html>
+                "#,
+            ))
+            .mount(&duckduckgo)
+            .await;
+
+        let exa_base_url = exa.uri();
+        let duckduckgo_base_url = duckduckgo.uri();
+        let endpoints = SearchEndpoints {
+            duckduckgo_base_url: &duckduckgo_base_url,
+            bing_base_url: "https://unused.invalid",
+            exa_base_url: &exa_base_url,
+        };
+        let client = reqwest::Client::new();
+        let search = run_provider_chain(
+            &client,
+            None,
+            "deepseek v4",
+            5,
+            &[SearchProvider::Exa, SearchProvider::DuckDuckGo],
+            Some("test-key"),
+            endpoints,
+        )
+        .await
+        .expect("exa failure should fall back to DuckDuckGo");
+
+        assert_eq!(search.source, SearchProvider::DuckDuckGo);
+        assert_eq!(search.results.len(), 1);
+        assert_eq!(search.results[0].title, "DDG & Result");
+        assert!(
+            search
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("Exa failed"))
         );
     }
 }

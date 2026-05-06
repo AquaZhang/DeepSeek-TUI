@@ -244,6 +244,7 @@ exec_policy = true
 # ─────────────────────────────────────────────────────────────────────────────────
 # Web Search
 # ─────────────────────────────────────────────────────────────────────────────────
+# If EXA_API_KEY is set, Exa runs before the configured backend chain.
 # auto = DuckDuckGo first, then Bing fallback.
 # bing = Bing first, then DuckDuckGo fallback.
 # duckduckgo = DuckDuckGo only.
